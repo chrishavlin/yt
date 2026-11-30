@@ -17,6 +17,9 @@ on:
         description: "Keep the answers generated for groups that have no store yet (they become the baseline). Off: such groups fail."
         type: boolean
         default: false
+      repo_overlay:
+        description: "owner/name to test code from, with this branch's test harness overlaid (blank = this repo, no overlay). Other repos: no stores, no commit status"
+        required: false
 
 permissions: {}
 
@@ -31,25 +34,41 @@ jobs:
     outputs:
       sha: ${{ steps.pin.outputs.sha }}
       groups: ${{ steps.pin.outputs.groups }}
+      repo: ${{ steps.pin.outputs.repo }}
+      overlay: ${{ steps.pin.outputs.overlay }}
+      foreign: ${{ steps.pin.outputs.foreign }}
     steps:
+      # repo_overlay (any repo, including this one) turns on the harness overlay; a repo other
+      # than this one is "foreign": no answer stores and no commit status.
       - name: Pin the SHA to test
         id: pin
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO_OVERLAY: ${{ inputs.repo_overlay }}
           PR: ${{ inputs.pr }}
           REF: ${{ inputs.ref }}
           ANSWER_GROUPS: ${{ inputs.groups }}
+          STORE_MISSING: ${{ inputs.store_missing }}
         run: |
-          if [ -n "$PR" ]; then
-            sha=$(gh api "repos/${{ github.repository }}/pulls/${PR}" --jq .head.sha)
-          elif [ -n "$REF" ]; then
-            sha=$(gh api "repos/${{ github.repository }}/commits/${REF}" --jq .sha)
-          else
-            sha="${{ github.sha }}"
+          overlay=false; foreign=false; repo="$GITHUB_REPOSITORY"
+          if [ -n "$REPO_OVERLAY" ]; then
+            [[ $REPO_OVERLAY =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::bad repo_overlay '$REPO_OVERLAY'"; exit 1; }
+            overlay=true; repo="$REPO_OVERLAY"
+            if [ "${repo,,}" != "${GITHUB_REPOSITORY,,}" ]; then
+              foreign=true
+              if [ "$STORE_MISSING" = "true" ]; then echo "::error::store_missing is not allowed with repo_overlay=$repo"; exit 1; fi
+              if [ -z "$PR$REF" ]; then echo "::error::repo_overlay=$repo needs pr or ref"; exit 1; fi
+            fi
           fi
-          echo "testing ${sha} (pr='${PR}' ref='${REF}' groups='${ANSWER_GROUPS}')"
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-          echo "groups=${ANSWER_GROUPS}" >> "$GITHUB_OUTPUT"
+          if [ -n "$PR" ]; then
+            sha=$(gh api "repos/${repo}/pulls/${PR}" --jq .head.sha)
+          elif [ -n "$REF" ]; then
+            sha=$(gh api "repos/${repo}/commits/${REF}" --jq .sha)
+          else
+            sha="$GITHUB_SHA"
+          fi
+          echo "testing ${repo}@${sha} (pr='${PR}' ref='${REF}' groups='${ANSWER_GROUPS}' overlay=${overlay} foreign=${foreign})"
+          { echo "sha=${sha}"; echo "groups=${ANSWER_GROUPS}"; echo "repo=${repo}"; echo "overlay=${overlay}"; echo "foreign=${foreign}"; } >> "$GITHUB_OUTPUT"
 
   answer-tests:
     needs: resolve
@@ -65,6 +84,7 @@ jobs:
       MPLCONFIGDIR: tests
     steps:
       - name: Mark pending on the commit
+        if: needs.resolve.outputs.foreign != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.resolve.outputs.sha }}
@@ -76,9 +96,38 @@ jobs:
       # pinned to the same hashes as build-test.yaml so dependabot bumps them together
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: ${{ needs.resolve.outputs.repo }}
           ref: ${{ needs.resolve.outputs.sha }}
           submodules: true
           persist-credentials: false
+
+      # Runs before the install step because ci_install.sh is sourced from the tree. The temp
+      # file keeps a failed fetch from leaving a truncated file; checkout's clean resets both.
+      - name: Overlay harness from the dispatching branch
+        if: needs.resolve.outputs.overlay == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for f in tests/nose_runner.py tests/ci_install.sh; do
+            gh api -H "Accept: application/vnd.github.raw" \
+              "repos/${GITHUB_REPOSITORY}/contents/${f}?ref=${GITHUB_SHA}" > "$f.overlay"
+            mv "$f.overlay" "$f"
+          done
+          git status --short tests/
+
+      - name: Job summary
+        env:
+          REPO: ${{ needs.resolve.outputs.repo }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          OVERLAY: ${{ needs.resolve.outputs.overlay }}
+        run: |
+          {
+            echo "Tested \`${REPO}@${SHA}\`"
+            if [ "$OVERLAY" = "true" ]; then
+              echo ""
+              echo "Harness (\`tests/nose_runner.py\`, \`tests/ci_install.sh\`) overlaid from \`${GITHUB_REPOSITORY}@${GITHUB_SHA}\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # --reinstall-package yt: the editable build compiles the Cython extensions in place, and
       # checkout's clean removes them between jobs while uv's cached build still looks valid.
@@ -115,12 +164,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: answer-tests-xunit-${{ needs.resolve.outputs.sha }}
+          name: answer-tests-xunit-${{ needs.resolve.outputs.foreign == 'true' && 'upstream-' || '' }}${{ needs.resolve.outputs.sha }}
           path: "*.xml"
           if-no-files-found: warn
 
       - name: Report status on the commit
-        if: always()
+        if: always() && needs.resolve.outputs.foreign != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.resolve.outputs.sha }}
